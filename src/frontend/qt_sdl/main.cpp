@@ -36,6 +36,7 @@
 #include <QKeyEvent>
 #include <QMimeData>
 #include <QVector>
+#include <QSet>
 #include <QCommandLineParser>
 #include <QStandardPaths>
 #include <QProcess>
@@ -519,32 +520,47 @@ int main(int argc, char** argv)
         for (int i = 0; i < nplayers; i++)
             createEmuInstance();
 
-        auto findRomByHash = [&](melonDS::u64 targetHash) -> QString
+        auto findRomByHash = [&](melonDS::u64 targetHash, const QString& expectedName) -> QString
         {
             if (targetHash == 0) return rompath;
             if (NetSync::HashROMFile(rompath.toStdString()) == targetHash) return rompath;
 
             QStringList dirs;
             dirs << QFileInfo(rompath).absolutePath();
-            QString appDir = QCoreApplication::applicationDirPath();
-            dirs << (appDir + "/BIOS and ROM")
-                 << (appDir + "/BIOS_and_ROMs")
-                 << (appDir + "/../BIOS and ROM")
-                 << (appDir + "/../BIOS_and_ROMs");
-#ifdef __APPLE__
-            dirs << (appDir + "/../../../BIOS and ROM")
-                 << (appDir + "/../../../BIOS_and_ROMs");
-#endif
+            {
+                Config::Table g = Config::GetGlobalTable();
+                Config::Array recent = g.GetArray("RecentROM");
+                for (int r = 0; r < (int)recent.Size(); r++)
+                {
+                    QString rp = QString::fromStdString(recent.GetString(r));
+                    if (!rp.isEmpty()) dirs << QFileInfo(rp).absolutePath();
+                }
+                QString lastFolder = g.GetQString("LastROMFolder");
+                if (!lastFolder.isEmpty()) dirs << lastFolder;
+            }
+            QStringList uniqueDirs;
             for (const QString& d : dirs)
             {
-                QDir dir(d);
-                if (!dir.exists()) continue;
-                const QFileInfoList entries = dir.entryInfoList(QStringList() << "*.nds" << "*.NDS", QDir::Files);
-                for (const QFileInfo& fi : entries)
+                QString c = QFileInfo(d).canonicalFilePath();
+                if (!c.isEmpty() && !uniqueDirs.contains(c, Qt::CaseInsensitive)) uniqueDirs << c;
+            }
+
+            QSet<QString> hashed;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                for (const QString& d : uniqueDirs)
                 {
-                    QString p = fi.canonicalFilePath();
-                    if (NetSync::HashROMFile(p.toStdString()) == targetHash)
-                        return p;
+                    QDir dir(d);
+                    const QFileInfoList entries = dir.entryInfoList(QStringList() << "*.nds" << "*.NDS", QDir::Files);
+                    for (const QFileInfo& fi : entries)
+                    {
+                        QString p = fi.canonicalFilePath();
+                        if (pass == 0 && fi.fileName().compare(expectedName, Qt::CaseInsensitive) != 0) continue;
+                        if (hashed.contains(p.toLower())) continue;
+                        hashed.insert(p.toLower());
+                        if (NetSync::HashROMFile(p.toStdString()) == targetHash)
+                            return p;
+                    }
                 }
             }
             return {};
@@ -563,13 +579,13 @@ int main(int argc, char** argv)
                     melonDS::u64 targetHash = NetSync::PlayerRomHash(i);
                     if (targetHash != 0 && targetHash != NetSync::PlayerRomHash(myslot))
                     {
-                        slotRom = findRomByHash(targetHash);
+                        slotRom = findRomByHash(targetHash, QString::fromStdString(NetSync::PlayerRomName(i)));
                         if (slotRom.isEmpty())
                         {
                             QString expectedName = QString::fromStdString(NetSync::PlayerRomName(i));
                             if (expectedName.isEmpty()) expectedName = "matching .nds ROM";
                             QMessageBox::critical(nullptr, "Multiplayer",
-                                QString("Missing ROM for %1 (%2).\n\nPut that .nds file in your \"BIOS and ROM\" folder to play with different game versions.")
+                                QString("Missing ROM for %1 (%2).\n\nPut that .nds file in the same folder as your own ROM to play with different game versions.")
                                     .arg(QString::fromStdString(NetSync::PlayerName(i)), expectedName));
                             NetSync::Stop();
                             deleteAllEmuInstances();
@@ -578,10 +594,16 @@ int main(int argc, char** argv)
                         }
                     }
                 }
+                NetSync::Log("boot instance %d (%s, %s): %s\n", i, i == myslot ? "this PC" : "other player",
+                    NetSync::PlayerName(i).c_str(), QFileInfo(slotRom).fileName().toStdString().c_str());
                 ok = inst->getEmuThread()->bootROM(QStringList{slotRom}, e);
             }
             else
+            {
+                NetSync::Log("boot instance %d (%s, %s): firmware (Download Play)\n", i, i == myslot ? "this PC" : "other player",
+                    NetSync::PlayerName(i).c_str());
                 ok = inst->getEmuThread()->bootFirmware(e);
+            }
 
             if (!ok)
             {
@@ -629,6 +651,11 @@ int main(int argc, char** argv)
         {
             if (MainWindow* w = emuInstances[myslot]->getMainWindow())
             {
+                for (int wi = 0; wi < kMaxWindows; wi++)
+                {
+                    MainWindow* ew = emuInstances[myslot]->getWindow(wi);
+                    if (ew && ew != w) ew->show();
+                }
                 w->show();
                 w->raise();
                 w->activateWindow();
@@ -638,7 +665,7 @@ int main(int argc, char** argv)
 
         int ret = melon.exec();
         NetSync::Abort();
-        // Stop the master co-scheduler thread before destroying ENet / EmuInstances
+        NetSync::ArmExitWatchdog();
         if (emuInstances[myslot])
         {
             emuInstances[myslot]->getEmuThread()->emuExit();

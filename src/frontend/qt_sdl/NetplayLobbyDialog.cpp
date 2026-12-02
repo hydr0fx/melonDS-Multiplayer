@@ -987,6 +987,7 @@ void NetplayLobbyDialog::onLanBeaconReadyRead()
         r.maxPlayers = obj.value("maxPlayers").toInt(4);
         r.hasPassword = obj.value("hasPassword").toBool(false);
         r.multiCard = obj.value("multiCard").toBool(false);
+        r.multiCardKnown = obj.contains("multiCard");
         r.hasLan = true;
         r.lastSeenMs = now;
         r.lastLanMs = now;
@@ -1045,6 +1046,7 @@ void NetplayLobbyDialog::onRefreshLobbies()
             r.maxPlayers = obj.value("maxPlayers").toInt(4);
             r.hasPassword = obj.value("hasPassword").toBool(false);
             r.multiCard = obj.value("multiCard").toBool(false);
+            r.multiCardKnown = obj.contains("multiCard");
             r.hasLan = false;
             r.lastSeenMs = nowMs;
             rooms[roomId] = r;
@@ -1199,17 +1201,43 @@ void NetplayLobbyDialog::joinDiscoveredRoom(const DiscoveredRoom& r, const QStri
                     }
                 }
             }
-            if (!matchedPath.isEmpty())
+            QString roomGame = r.game.isEmpty() ? "another game" : r.game;
+            QString curGame = QFileInfo(romPath).fileName();
+
+            if (!r.multiCardKnown)
+            {
+                QMessageBox box(QMessageBox::Question, "Different Game",
+                    QString("This room is playing \"%1\".\nYour selected game is \"%2\".\n\n"
+                            "If the host created the room in Multi-Card Wireless Play mode, every player can use "
+                            "their own ROM (different versions, randomizer seeds...). Each player also needs the "
+                            "other players' .nds files in the same folder as their own ROM.")
+                        .arg(roomGame, curGame),
+                    QMessageBox::NoButton, this);
+                QPushButton* btnMine = box.addButton("Join with my game", QMessageBox::AcceptRole);
+                QPushButton* btnHost = matchedPath.isEmpty() ? nullptr
+                    : box.addButton(QString("Use \"%1\"").arg(QFileInfo(matchedPath).fileName()), QMessageBox::ActionRole);
+                box.addButton(QMessageBox::Cancel);
+                box.setDefaultButton(btnMine);
+                box.exec();
+
+                if (btnHost && box.clickedButton() == btnHost)
+                {
+                    selectOrAddRom(matchedPath);
+                    romPath = matchedPath;
+                }
+                else if (box.clickedButton() != btnMine)
+                    return;
+            }
+            else if (!matchedPath.isEmpty())
             {
                 selectOrAddRom(matchedPath);
                 romPath = matchedPath;
             }
             else
             {
-                QString roomGame = r.game.isEmpty() ? "another game" : r.game;
-                QString curGame = QFileInfo(romPath).fileName();
                 QMessageBox::warning(this, "Wrong Game Selected",
-                    QString("This room is playing \"%1\".\nYour selected game is \"%2\".\n\nPlease select the matching .nds ROM in the Game dropdown.")
+                    QString("This room is playing \"%1\".\nYour selected game is \"%2\".\n\nPlease select the matching .nds ROM in the Game dropdown.\n\n"
+                            "To play with different ROMs (game versions, randomizers, etc), the host must create the room in Multi-Card Wireless Play mode.")
                         .arg(roomGame, curGame));
                 return;
             }

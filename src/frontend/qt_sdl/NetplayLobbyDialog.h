@@ -50,6 +50,7 @@ struct DiscoveredRoom
     int maxPlayers = 4;
     bool hasPassword = false;
     bool multiCard = false;
+    bool multiCardKnown = false;
     bool isPrivate = false;
     bool hasLan = false;
     qint64 lastSeenMs = 0;

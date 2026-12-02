@@ -30,6 +30,7 @@
 #include <mmsystem.h>
 #else
 #include <arpa/inet.h>
+#include <unistd.h>
 #endif
 
 #include <QCoreApplication>
@@ -200,6 +201,7 @@ static u32 gLastFrameSent[kMaxPlayers] = {};
 static std::atomic<bool> gGo{false};
 static std::atomic<int> gReadyCount{0};
 static std::atomic<bool> gPeerLost{false};
+static std::atomic<bool> gAbortRequested{false}; // this PC is ending the session (not a lost peer)
 
 static std::vector<u8> gPlayerSaves[kMaxPlayers];
 static std::vector<u8> gLocalSave;
@@ -496,9 +498,10 @@ static std::string ResolvePath(const std::string& p)
 }
 
 bool Configured() { return gConfigured; }
-void ClearConfigured() { gConfigured = false; gPeerLost = false; gDlgCanceled = false; }
+void ClearConfigured() { gConfigured = false; gPeerLost = false; gAbortRequested = false; gDlgCanceled = false; }
 bool Active() { return gActive.load(); }
 bool Aborted() { return gPeerLost.load(); }
+bool AbortRequested() { return gAbortRequested.load(); }
 bool IsHost() { return gIsHost; }
 bool UseJIT() { return gUseJIT; }
 bool MultiCard() { return gMultiCard; }
@@ -1381,7 +1384,8 @@ bool Start(const std::string& romPath, std::string& error)
     std::string mode = !gCliMode.empty() ? gCliMode : (envMode ? envMode : "");
     if (mode.empty()) return true;
     gConfigured = true;
-    bool headless = (getenv("MELONDS_NETSYNC_HEADLESS") && *getenv("MELONDS_NETSYNC_HEADLESS"));
+    gAbortRequested = false;
+    bool headless =(getenv("MELONDS_NETSYNC_HEADLESS") && *getenv("MELONDS_NETSYNC_HEADLESS"));
 
     gIsHost = (mode == "host");
     if (const char* sl = getenv("MELONDS_NETSYNC_SIM_LOSS_PCT")) gSimLossPct = std::clamp(atoi(sl), 0, 50);
@@ -2903,9 +2907,25 @@ bool WaitAndGo(std::string& error)
 
 void Abort()
 {
+    gAbortRequested = true;
     gPeerLost = true;
     gGo = true;
     gInCV.notify_all();
+}
+
+void ArmExitWatchdog(int seconds)
+{
+    static std::atomic<bool> armed{false};
+    if (armed.exchange(true)) return;
+    Log("exit watchdog armed (%d s)\n", seconds);
+    std::thread([seconds]() {
+        std::this_thread::sleep_for(std::chrono::seconds(seconds));
+#ifdef _WIN32
+        TerminateProcess(GetCurrentProcess(), 0);
+#else
+        _exit(0);
+#endif
+    }).detach();
 }
 
 void Stop()

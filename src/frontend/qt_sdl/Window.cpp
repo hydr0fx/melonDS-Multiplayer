@@ -41,6 +41,7 @@
 #include <QVector>
 #include <QCommandLineParser>
 #include <QDesktopServices>
+#include <QPointer>
 #ifndef _WIN32
 #include <QGuiApplication>
 #include <QSocketNotifier>
@@ -575,6 +576,10 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
 
                 connect(grpScreenLayout, &QActionGroup::triggered, this, &MainWindow::onChangeScreenLayout);
 
+                actSeparateWindows = submenu->addAction("Separate windows");
+                actSeparateWindows->setCheckable(true);
+                connect(actSeparateWindows, &QAction::triggered, this, &MainWindow::onChangeSeparateWindows);
+
                 submenu->addSeparator();
 
                 actScreenSwap = submenu->addAction("Swap screens");
@@ -882,18 +887,33 @@ void MainWindow::closeEvent(QCloseEvent* event)
 {
     // NetSync: closing the visible window ends the whole session (the other
     // instances are hidden and must not keep running in the background)
-    if (NetSync::Configured())
+    // (an extra window, like the separate touch screen, can be closed without ending it)
+    if (NetSync::Configured() && windowID == 0)
     {
         NetSync::Abort();
+        NetSync::ArmExitWatchdog();
         QMetaObject::invokeMethod(qApp, "quit", Qt::QueuedConnection);
     }
 
-    if (emuInstance)
+    disconnect(qApp, &QApplication::applicationStateChanged, this, &MainWindow::onAppStateChanged);
+
+    bool hiddenNetWindow = NetSync::Configured() && emuInstance &&
+                           emuInstance->getInstanceID() != NetSync::LocalSlot();
+
+    if (emuInstance && !hiddenNetWindow)
     {
         if (windowID == 0)
             emuInstance->saveEnabledWindows();
         else
+        {
+            MainWindow* mainWin = emuInstance->getMainWindow();
+            if (!enabledSaved && mainWin && mainWin != this &&
+                getScreenSizing() == screenSizing_BotOnly && mainWin->getScreenSizing() == screenSizing_TopOnly)
+            {
+                mainWin->setScreenSizing(localCfg.GetInt("SeparateWindowsPrevSizing"));
+            }
             saveEnabled(false);
+        }
     }
 
     // explicitly close children windows, so the OpenGL contexts get closed properly
@@ -903,16 +923,20 @@ void MainWindow::closeEvent(QCloseEvent* event)
 
     if (!emuInstance) return;
 
-    QByteArray geom = saveGeometry();
-    QByteArray enc = geom.toBase64(QByteArray::Base64Encoding);
-    windowCfg.SetString("Geometry", enc.toStdString());
-    Config::Save();
+    if (!hiddenNetWindow)
+    {
+        QByteArray geom = saveGeometry();
+        QByteArray enc = geom.toBase64(QByteArray::Base64Encoding);
+        windowCfg.SetString("Geometry", enc.toStdString());
+        Config::Save();
+    }
 
     emuInstance->deleteWindow(windowID, false);
 
     // emuInstance may be deleted
     // prevent use after free from us
     emuInstance = nullptr;
+    emuThread = nullptr;
     QMainWindow::closeEvent(event);
 }
 
@@ -965,7 +989,14 @@ void MainWindow::createScreenPanel()
         actScreenFiltering->setEnabled(hasOGL);
     panel->osdSetEnabled(showOSD);
 
-    connect(emuThread, SIGNAL(windowUpdate()), panel, SLOT(repaint()));
+    ScreenPanel* updPanel = panel;
+    QPointer<EmuThread> updThread = emuThread;
+    connect(emuThread, &EmuThread::windowUpdate, updPanel, [updThread, updPanel]() {
+        if (!updThread) return;
+        updThread->windowUpdateHandled();
+        updPanel->repaint();
+    });
+    emuThread->windowUpdateHandled();
 
     connect(this, SIGNAL(screenLayoutChange()), panel, SLOT(onScreenLayoutChanged()));
     emit screenLayoutChange();
@@ -1147,6 +1178,9 @@ void MainWindow::onFocusOut()
 
 void MainWindow::onAppStateChanged(Qt::ApplicationState state)
 {
+    
+    if (!emuInstance || !emuThread) return;
+
     if (state == Qt::ApplicationInactive)
     {
         emuInstance->keyReleaseAll();
@@ -1781,6 +1815,7 @@ void MainWindow::onStop()
     if (NetSync::Active() || NetSync::Configured())
     {
         NetSync::Abort();
+        NetSync::ArmExitWatchdog();
         if (emuInstance && emuInstance->getEmuThread())
         {
             emuInstance->getEmuThread()->emuExit();
@@ -2195,12 +2230,96 @@ void MainWindow::onChangeScreenSwap(bool checked)
     emit screenLayoutChange();
 }
 
+int MainWindow::getScreenSizing()
+{
+    return windowCfg.GetInt("ScreenSizing");
+}
+
+void MainWindow::setScreenSizing(int sizing)
+{
+    if (sizing < 0 || sizing >= screenSizing_MAX) sizing = screenSizing_Even;
+    windowCfg.SetInt("ScreenSizing", sizing);
+    if (hasMenu)
+        actScreenSizing[sizing]->setChecked(true);
+
+    emit screenLayoutChange();
+}
+
+void MainWindow::updateSeparateWindowsCheck()
+{
+    if (!hasMenu || !emuInstance) return;
+
+    MainWindow* mainWin = emuInstance->getMainWindow();
+    bool on = false;
+    if (mainWin && mainWin->getScreenSizing() == screenSizing_TopOnly)
+    {
+        for (int i = 0; i < kMaxWindows; i++)
+        {
+            MainWindow* w = emuInstance->getWindow(i);
+            if (w && w != mainWin && w->getScreenSizing() == screenSizing_BotOnly)
+                on = true;
+        }
+    }
+    actSeparateWindows->setChecked(on);
+}
+
+void MainWindow::onChangeSeparateWindows(bool checked)
+{
+    MainWindow* mainWin = emuInstance->getMainWindow();
+    if (!mainWin) return;
+
+    if (checked)
+    {
+        int prev = mainWin->getScreenSizing();
+        if (prev != screenSizing_TopOnly && prev != screenSizing_BotOnly)
+            localCfg.SetInt("SeparateWindowsPrevSizing", prev);
+        mainWin->setScreenSizing(screenSizing_TopOnly);
+
+        auto findTouchWindow = [&]() -> MainWindow*
+        {
+            for (int i = 0; i < kMaxWindows; i++)
+            {
+                MainWindow* w = emuInstance->getWindow(i);
+                if (w && w != mainWin) return w;
+            }
+            return nullptr;
+        };
+
+        MainWindow* touchWin = findTouchWindow();
+        if (!touchWin)
+        {
+            emuInstance->createWindow();
+            touchWin = findTouchWindow();
+        }
+        if (touchWin)
+        {
+            touchWin->setScreenSizing(screenSizing_BotOnly);
+            touchWin->show(); // in netplay new windows start hidden
+            touchWin->raise();
+        }
+    }
+    else
+    {
+        for (int i = 0; i < kMaxWindows; i++)
+        {
+            MainWindow* w = emuInstance->getWindow(i);
+            if (w && w != mainWin && w->getScreenSizing() == screenSizing_BotOnly)
+                w->close();
+        }
+        if (mainWin->getScreenSizing() == screenSizing_TopOnly)
+            mainWin->setScreenSizing(localCfg.GetInt("SeparateWindowsPrevSizing"));
+    }
+
+    emuInstance->doOnAllWindows([](MainWindow* w) { w->updateSeparateWindowsCheck(); });
+}
+
 void MainWindow::onChangeScreenSizing(QAction* act)
 {
     int sizing = act->data().toInt();
     windowCfg.SetInt("ScreenSizing", sizing);
 
     emit screenLayoutChange();
+    emuInstance->doOnAllWindows([](MainWindow* w) { w->updateSeparateWindowsCheck(); });
 }
 
 void MainWindow::onChangeScreenAspect(QAction* act)

@@ -140,6 +140,8 @@ public:
     int frontBuffer = 0;
     QMutex frontBufferLock;
 
+    void windowUpdateHandled() { windowUpdatePending.store(false); }
+
     QWaitCondition glBorrowCond;
     QMutex glBorrowMutex;
 
@@ -206,6 +208,10 @@ private:
 
     // NetSync: frames run since this instance was booted
     unsigned int netFrame = 0;
+
+    void requestWindowUpdate();
+    std::atomic<bool> windowUpdatePending{false};
+    double windowUpdateSentAt = 0.0;
 };
 
 #endif // EMUTHREAD_H
