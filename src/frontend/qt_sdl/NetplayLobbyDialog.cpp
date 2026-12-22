@@ -66,10 +66,11 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
-static const char* kDefaultLobbyUrl = "http://92.5.184.40:8787";
+static const char* kDefaultLobbyUrl = "http://92.6.17.238:8787";
 static const char* kOldDefaultLobbyUrl = "https://melonds-lobby.crackobdi.workers.dev";
+static const char* kOldOracleLobbyUrl = "http://92.5.184.40:8787";
 static const char* kPrivatePrefix = "__priv__:";
-static const char* kAppVersion = "v1.5";
+static const char* kAppVersion = "v1.6";
 
 static void startInAppUpdate(QWidget* parent, const QString& tag, const QString& assetUrl, const QString& htmlUrl);
 
@@ -227,7 +228,9 @@ NetplayLobbyDialog::NetplayLobbyDialog(QWidget* parent, int initialTab)
     Config::Table globalCfg = Config::GetGlobalTable();
     Config::Table localCfg = Config::GetLocalTable(0);
     lobbyServerUrl = globalCfg.GetQString("Netplay.LobbyURL").trimmed();
-    if (lobbyServerUrl.isEmpty() || lobbyServerUrl == QString::fromLatin1(kOldDefaultLobbyUrl))
+    if (lobbyServerUrl.isEmpty() ||
+        lobbyServerUrl == QString::fromLatin1(kOldDefaultLobbyUrl) ||
+        lobbyServerUrl == QString::fromLatin1(kOldOracleLobbyUrl))
     {
         lobbyServerUrl = QString::fromLatin1(kDefaultLobbyUrl);
         globalCfg.SetQString("Netplay.LobbyURL", lobbyServerUrl);
