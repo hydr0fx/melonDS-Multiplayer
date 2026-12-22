@@ -168,6 +168,7 @@ async function handle(req, res) {
       players: clampInt(body.players, 0, maxPlayers, 1),
       maxPlayers,
       hasPassword: Boolean(body.hasPassword),
+      multiCard: Boolean(body.multiCard),
       updatedAt: now,
       ownerIp: existing?.ownerIp || ip,
     });

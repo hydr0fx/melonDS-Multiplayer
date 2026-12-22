@@ -163,6 +163,13 @@ void EmuThread::run()
 
     while (emuStatus != emuStatus_Exit)
     {
+        if (NetSync::Configured() && NetSync::AbortRequested())
+        {
+            handleMessages();
+            SDL_Delay(5);
+            continue;
+        }
+
         if (emuInstance->instanceID == 0 && !NetSync::Active())
             MPInterface::Get().Process();
 
@@ -491,7 +498,7 @@ void EmuThread::run()
             winUpdateCount++;
             if (winUpdateCount >= winUpdateFreq && !useOpenGL)
             {
-                emit windowUpdate();
+                requestWindowUpdate();
                 winUpdateCount = 0;
             }
             
@@ -614,7 +621,7 @@ void EmuThread::run()
             }
             else
             {
-                emit windowUpdate();
+                requestWindowUpdate();
 
                 snprintf(melontitle, sizeof(melontitle), "melonDS " MELONDS_VERSION);
                 changeWindowTitle(melontitle);
@@ -632,6 +639,16 @@ void EmuThread::run()
     }
 }
 
+void EmuThread::requestWindowUpdate()
+{
+    double now = SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency();
+    if (windowUpdatePending.exchange(true) && (now - windowUpdateSentAt) < 0.25)
+        return;
+
+    windowUpdateSentAt = now;
+    emit windowUpdate();
+}
+
 void EmuThread::sendMessage(Message msg)
 {
     msgMutex.lock();
@@ -642,7 +659,10 @@ void EmuThread::sendMessage(Message msg)
 void EmuThread::waitMessage(int num)
 {
     if (QThread::currentThread() == this) return;
-    msgSemaphore.acquire(num);
+    while (!msgSemaphore.tryAcquire(num, 50))
+    {
+        if (!isRunning()) return;
+    }
 }
 
 void EmuThread::waitAllMessages()
@@ -676,7 +696,6 @@ void EmuThread::handleMessages()
         case msg_EmuRun:
             if (NetSync::Active() && emuInstance->instanceID != NetSync::LocalSlot())
             {
-                // Hidden NetSync instances are stepped by the master co-scheduler thread
                 emuStatus = emuStatus_Paused;
                 emuPauseStack = emuPauseStackRunning;
                 emuActive = true;

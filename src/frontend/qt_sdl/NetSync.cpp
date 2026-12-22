@@ -30,6 +30,7 @@
 #include <mmsystem.h>
 #else
 #include <arpa/inet.h>
+#include <unistd.h>
 #endif
 
 #include <QCoreApplication>
@@ -61,6 +62,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
+#include <QPointer>
 #include <QPointF>
 #include <QPolygonF>
 #include <QPushButton>
@@ -72,10 +74,12 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QString>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QEventLoop>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStandardPaths>
 #include <cmath>
 #ifdef __APPLE__
@@ -116,6 +120,30 @@ enum
     Msg_LobbyState,
     Msg_Chat,
     Msg_ChatMedia,
+    Msg_RomChange,
+    Msg_RomState,
+    Msg_RomVerify,
+    Msg_RomResult,
+};
+
+enum
+{
+    Rom_Unknown = 0,
+    Rom_Checking,
+    Rom_OK,
+    Rom_Bad,
+    Rom_NoAnswer,
+    Rom_Legacy,
+};
+
+struct RomJob
+{
+    std::atomic<bool> done{false};
+    u32 id = 0;
+    std::string path;
+    u64 hash = 0;
+    u32 size = 0;
+    u8 have = 0;
 };
 
 struct InputRec
@@ -200,12 +228,20 @@ static u32 gLastFrameSent[kMaxPlayers] = {};
 static std::atomic<bool> gGo{false};
 static std::atomic<int> gReadyCount{0};
 static std::atomic<bool> gPeerLost{false};
+static std::atomic<bool> gAbortRequested{false}; // this PC is ending the session (not a lost peer)
 
 static std::vector<u8> gPlayerSaves[kMaxPlayers];
 static std::vector<u8> gLocalSave;
 static u64 gPlayerRomHashes[kMaxPlayers] = {};
 static std::string gPlayerRomNames[kMaxPlayers];
+static u32 gPlayerRomSizes[kMaxPlayers] = {};
+static u8 gPlayerRomStatus[kMaxPlayers] = {};
+static u8 gPlayerRomHave[kMaxPlayers] = {};
+static bool gPlayerRomAware[kMaxPlayers] = {};
+static bool gRomLobby = false;
 static std::string gLocalRomName;
+static std::string gLocalRomPath;
+static u32 gLocalRomSize = 0;
 
 static std::mutex gHashMutex;
 static std::map<u64, u32> gHostHashes;                   // key = (inst<<32)|frame -> hash
@@ -459,15 +495,26 @@ void Log(const char* fmt, ...)
     fflush(gLog);
 }
 
-static u64 HashFile(const std::string& path, std::vector<u8>* keep = nullptr)
+static u64 HashFile(const std::string& path, std::vector<u8>* keep = nullptr, u64* outSize = nullptr)
 {
+    if (outSize) *outSize = 0;
     std::ifstream f(path, std::ios::binary);
     if (!f) return 0;
-    std::vector<u8> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::vector<char> chunk(1024 * 1024);
     u64 h = 1469598103934665603ULL;
-    for (u8 b : data) { h ^= b; h *= 1099511628211ULL; }
-    if (keep) *keep = std::move(data);
-    return h ^ (u64)data.size();
+    u64 total = 0;
+    while (f)
+    {
+        f.read(chunk.data(), (std::streamsize)chunk.size());
+        size_t got = (size_t)f.gcount();
+        if (!got) break;
+        const u8* p = (const u8*)chunk.data();
+        for (size_t i = 0; i < got; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+        if (keep) keep->insert(keep->end(), p, p + got);
+        total += got;
+    }
+    if (outSize) *outSize = total;
+    return h ^ total;
 }
 
 static std::string ResolvePath(const std::string& p)
@@ -496,9 +543,10 @@ static std::string ResolvePath(const std::string& p)
 }
 
 bool Configured() { return gConfigured; }
-void ClearConfigured() { gConfigured = false; gPeerLost = false; gDlgCanceled = false; }
+void ClearConfigured() { gConfigured = false; gPeerLost = false; gAbortRequested = false; gDlgCanceled = false; }
 bool Active() { return gActive.load(); }
 bool Aborted() { return gPeerLost.load(); }
+bool AbortRequested() { return gAbortRequested.load(); }
 bool IsHost() { return gIsHost; }
 bool UseJIT() { return gUseJIT; }
 bool MultiCard() { return gMultiCard; }
@@ -747,11 +795,6 @@ const std::vector<u8>& PlayerSave(int slot)
 }
 const std::vector<u8>& HostSave() { return PlayerSave(0); }
 
-u64 HashROMFile(const std::string& path)
-{
-    return HashFile(path);
-}
-
 u64 PlayerRomHash(int slot)
 {
     if (slot < 0 || slot >= kMaxPlayers) return 0;
@@ -768,6 +811,200 @@ static std::string RomBaseName(const std::string& path)
 {
     size_t sep = path.find_last_of("/\\");
     return (sep == std::string::npos) ? path : path.substr(sep + 1);
+}
+
+static QStringList RomSearchDirs(const std::string& romPath)
+{
+    QStringList dirs;
+    dirs << QFileInfo(QString::fromStdString(romPath)).absolutePath();
+    Config::Table g = Config::GetGlobalTable();
+    Config::Array recent = g.GetArray("RecentROM");
+    for (int r = 0; r < (int)recent.Size(); r++)
+    {
+        QString rp = QString::fromStdString(recent.GetString(r));
+        if (!rp.isEmpty()) dirs << QFileInfo(rp).absolutePath();
+    }
+    QString lastFolder = g.GetQString("LastROMFolder");
+    if (!lastFolder.isEmpty()) dirs << lastFolder;
+
+    QStringList unique;
+    for (const QString& d : dirs)
+    {
+        QString c = QFileInfo(d).canonicalFilePath();
+        if (!c.isEmpty() && !unique.contains(c, Qt::CaseInsensitive)) unique << c;
+    }
+    return unique;
+}
+
+static u64 CachedRomHash(const QFileInfo& fi)
+{
+    struct Entry { qint64 size; qint64 time; u64 hash; };
+    static std::mutex mutex;
+    static std::map<QString, Entry> cache;
+
+    QString path = fi.canonicalFilePath();
+    qint64 size = fi.size();
+    qint64 time = fi.lastModified().toMSecsSinceEpoch();
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        auto it = cache.find(path);
+        if (it != cache.end() && it->second.size == size && it->second.time == time)
+            return it->second.hash;
+    }
+    u64 hash = HashFile(path.toStdString());
+    std::lock_guard<std::mutex> lk(mutex);
+    cache[path] = {size, time, hash};
+    return hash;
+}
+
+static std::string FindRomFile(const QStringList& dirs, u64 hash, u32 size, const std::string& name)
+{
+    QString expected = QString::fromStdString(name);
+    QSet<QString> seen;
+    for (int pass = 0; pass < 2; pass++)
+    {
+        for (const QString& d : dirs)
+        {
+            const QFileInfoList entries = QDir(d).entryInfoList(QStringList() << "*.nds" << "*.NDS", QDir::Files);
+            for (const QFileInfo& fi : entries)
+            {
+                if (gAbortRequested) return {};
+                if (pass == 0 && fi.fileName().compare(expected, Qt::CaseInsensitive) != 0) continue;
+                if (size != 0 && fi.size() != (qint64)size) continue;
+                QString p = fi.canonicalFilePath();
+                if (seen.contains(p.toLower())) continue;
+                seen.insert(p.toLower());
+                if (CachedRomHash(fi) == hash) return p.toStdString();
+            }
+        }
+    }
+    return {};
+}
+
+std::string LocalRomPath() { return gLocalRomPath; }
+
+std::string FindPlayerRom(int slot)
+{
+    if (slot < 0 || slot >= kMaxPlayers) return {};
+    u64 hash = gPlayerRomHashes[slot];
+    if (hash == 0 || hash == gRomHash) return gLocalRomPath;
+    return FindRomFile(RomSearchDirs(gLocalRomPath), hash, gPlayerRomSizes[slot], gPlayerRomNames[slot]);
+}
+
+static std::shared_ptr<RomJob> StartChangeJob(const std::string& path)
+{
+    auto job = std::make_shared<RomJob>();
+    job->path = path;
+    std::thread([job]() {
+        u64 size = 0;
+        job->hash = HashFile(job->path, nullptr, &size);
+        job->size = (u32)size;
+        job->done = true;
+    }).detach();
+    return job;
+}
+
+static std::shared_ptr<RomJob> StartVerifyJob(u32 id)
+{
+    struct Entry { u64 hash = 0; u32 size = 0; std::string name; };
+    auto job = std::make_shared<RomJob>();
+    job->id = id;
+    job->path = gLocalRomPath;
+    std::vector<Entry> roms(kMaxPlayers);
+    for (int i = 0; i < kMaxPlayers; i++)
+        if (gMultiCard || i == 0 || i == gSlot)
+            roms[i] = {gPlayerRomHashes[i], gPlayerRomSizes[i], gPlayerRomNames[i]};
+    QStringList dirs;
+    if (gMultiCard) dirs = RomSearchDirs(gLocalRomPath);
+    std::thread([job, roms, dirs, slot = gSlot, multi = gMultiCard]() {
+        u64 own = HashFile(job->path);
+        u8 have = 0;
+        for (int i = 0; i < kMaxPlayers; i++)
+        {
+            if (!roms[i].hash) continue;
+            bool ok = (own != 0 && own == roms[i].hash);
+            if (!ok && multi && i != slot)
+                ok = !FindRomFile(dirs, roms[i].hash, roms[i].size, roms[i].name).empty();
+            if (ok) have |= (1 << i);
+        }
+        job->have = have;
+        job->done = true;
+    }).detach();
+    return job;
+}
+
+static void ClearPlayerRom(int slot)
+{
+    gPlayerRomHashes[slot] = 0;
+    gPlayerRomNames[slot].clear();
+    gPlayerRomSizes[slot] = 0;
+    gPlayerRomStatus[slot] = Rom_Unknown;
+    gPlayerRomHave[slot] = 0;
+    gPlayerRomAware[slot] = false;
+}
+
+static QString PlayerLabel(int slot)
+{
+    return gPlayerNames[slot].empty() ? QString("Player %1").arg(slot + 1) : QString::fromUtf8(gPlayerNames[slot].c_str());
+}
+
+static QString RomLabel(int slot)
+{
+    QString name = QString::fromStdString(gPlayerRomNames[slot]);
+    if (name.isEmpty()) name = "unknown game";
+    return QString("%1 [%2]").arg(name, QString("%1").arg((u32)(gPlayerRomHashes[slot] >> 32), 8, 16, QChar('0')).toUpper());
+}
+
+static QString RomProblem(int slot)
+{
+    if (gPlayerRomStatus[slot] == Rom_NoAnswer)
+        return QString("%1 did not answer the ROM check.").arg(PlayerLabel(slot));
+    if (!(gPlayerRomHave[slot] & (1 << slot)))
+        return QString("%1: the ROM file changed or could not be read.").arg(PlayerLabel(slot));
+    if (!gMultiCard)
+        return QString("%1 has a different ROM: %2. The host has %3.").arg(PlayerLabel(slot), RomLabel(slot), RomLabel(0));
+    QStringList missing;
+    for (int i = 0; i < kMaxPlayers; i++)
+        if (gPlayerRomHashes[i] && !(gPlayerRomHave[slot] & (1 << i)) && !missing.contains(RomLabel(i)))
+            missing << RomLabel(i);
+    return QString("%1 is missing %2.").arg(PlayerLabel(slot), missing.join(", "));
+}
+
+static bool RomsChecking()
+{
+    for (int i = 0; i < kMaxPlayers; i++)
+        if (gPlayerConnected[i] && gPlayerRomStatus[i] == Rom_Checking) return true;
+    return false;
+}
+
+static QStringList RomProblems()
+{
+    QStringList problems;
+    for (int i = 0; i < kMaxPlayers; i++)
+        if (gPlayerConnected[i] && (gPlayerRomStatus[i] == Rom_Bad || gPlayerRomStatus[i] == Rom_NoAnswer))
+            problems << RomProblem(i);
+    return problems;
+}
+
+static QString RomSummary()
+{
+    if (RomsChecking()) return "Checking ROMs...";
+    QStringList problems = RomProblems();
+    if (!problems.isEmpty()) return problems.join("\n");
+    int players = 0, good = 0;
+    QStringList legacy;
+    for (int i = 0; i < kMaxPlayers; i++)
+    {
+        if (!gPlayerConnected[i]) continue;
+        players++;
+        if (gPlayerRomStatus[i] == Rom_OK) good++;
+        if (gPlayerRomStatus[i] == Rom_Legacy) legacy << PlayerLabel(i);
+    }
+    if (!legacy.isEmpty())
+        return QString("%1 uses an older version, so their ROMs cannot be checked.").arg(legacy.join(", "));
+    if (players >= 2 && good == players)
+        return gMultiCard ? "Every player has all the ROMs needed." : "All players have the same ROM.";
+    return "ROMs not verified yet.";
 }
 
 static void LoadLocalSave(const std::string& romPath, std::vector<u8>& out)
@@ -1381,7 +1618,8 @@ bool Start(const std::string& romPath, std::string& error)
     std::string mode = !gCliMode.empty() ? gCliMode : (envMode ? envMode : "");
     if (mode.empty()) return true;
     gConfigured = true;
-    bool headless = (getenv("MELONDS_NETSYNC_HEADLESS") && *getenv("MELONDS_NETSYNC_HEADLESS"));
+    gAbortRequested = false;
+    bool headless =(getenv("MELONDS_NETSYNC_HEADLESS") && *getenv("MELONDS_NETSYNC_HEADLESS"));
 
     gIsHost = (mode == "host");
     if (const char* sl = getenv("MELONDS_NETSYNC_SIM_LOSS_PCT")) gSimLossPct = std::clamp(atoi(sl), 0, 50);
@@ -1487,8 +1725,12 @@ bool Start(const std::string& romPath, std::string& error)
 
     // hash the files that must be identical on every PC
     Config::Table cfg = Config::GetGlobalTable();
-    gRomHash = HashFile(romPath);
+    u64 romSize = 0;
+    gRomHash = HashFile(romPath, nullptr, &romSize);
+    gLocalRomPath = romPath;
+    gLocalRomSize = (u32)romSize;
     gLocalRomName = RomBaseName(romPath);
+    gRomLobby = false;
     gBios7Hash = HashFile(ResolvePath(cfg.GetString("DS.BIOS7Path")));
     gBios9Hash = HashFile(ResolvePath(cfg.GetString("DS.BIOS9Path")));
     gFwHash = HashFile(ResolvePath(cfg.GetString("DS.FirmwarePath")));
@@ -1512,8 +1754,7 @@ bool Start(const std::string& romPath, std::string& error)
         gPeerPingMs[i] = -1;
         gPlayerConnected[i] = false;
         gPlayerAvatars[i].clear();
-        gPlayerRomHashes[i] = 0;
-        gPlayerRomNames[i].clear();
+        ClearPlayerRom(i);
     }
     gLocalAvatar.clear();
     if (!headless)
@@ -1537,6 +1778,73 @@ bool Start(const std::string& romPath, std::string& error)
     QPushButton* cancelBtn = nullptr;
     QLabel* hostInfoLbl = nullptr;
     QWidget* hostPanel = nullptr;
+    QWidget* romPanel = nullptr;
+    QLabel* romStatusLbl = nullptr;
+    QPushButton* changeRomBtn = nullptr;
+    QPushButton* verifyRomBtn = nullptr;
+    QPointer<QFileDialog> romDlg;
+    std::shared_ptr<RomJob> changeJob;
+    std::shared_ptr<RomJob> verifyJob;
+    std::function<void()> requestVerify;
+    std::function<void()> localRomChanged;
+    std::function<void(const RomJob&)> localVerifyDone;
+
+    auto chooseRom = [&]()
+    {
+        if (romDlg || changeJob || !gSyncDlg) return;
+        romDlg = new QFileDialog(gSyncDlg.get(), "Change Game",
+            QFileInfo(QString::fromStdString(gLocalRomPath)).absolutePath(), "Nintendo DS ROM (*.nds)");
+        romDlg->setAttribute(Qt::WA_DeleteOnClose);
+        romDlg->setFileMode(QFileDialog::ExistingFile);
+        QObject::connect(romDlg.data(), &QFileDialog::fileSelected, [&](const QString& file) {
+            if (!file.isEmpty() && !changeJob) changeJob = StartChangeJob(file.toStdString());
+        });
+        romDlg->open();
+    };
+
+    auto pollRomJobs = [&]()
+    {
+        if (changeJob && changeJob->done)
+        {
+            auto job = std::move(changeJob);
+            changeJob.reset();
+            if (!job->hash || !job->size)
+            {
+                if (gSyncDlg)
+                {
+                    auto* box = new QMessageBox(QMessageBox::Warning, "Multiplayer", "Could not read that ROM file.",
+                        QMessageBox::Ok, gSyncDlg.get());
+                    box->setAttribute(Qt::WA_DeleteOnClose);
+                    box->open();
+                }
+            }
+            else
+            {
+                gLocalRomPath = job->path;
+                gLocalRomName = RomBaseName(job->path);
+                gRomHash = job->hash;
+                gLocalRomSize = job->size;
+                Log("game changed to %s (%016llX)\n", gLocalRomName.c_str(), (unsigned long long)gRomHash);
+                Config::GetGlobalTable().SetQString("Netplay.LastROM", QString::fromStdString(gLocalRomPath));
+                Config::Save();
+                if (localRomChanged) localRomChanged();
+            }
+        }
+        if (verifyJob && verifyJob->done)
+        {
+            auto job = std::move(verifyJob);
+            verifyJob.reset();
+            if (localVerifyDone) localVerifyDone(*job);
+        }
+    };
+
+    auto closeRomUI = [&]()
+    {
+        changeJob.reset();
+        verifyJob.reset();
+        if (romDlg) romDlg->close();
+        if (romPanel) romPanel->hide();
+    };
 
     auto sendChatText = [&]()
     {
@@ -1554,7 +1862,7 @@ bool Start(const std::string& romPath, std::string& error)
         {
             gSyncDlg = std::make_unique<QDialog>();
             gSyncDlg->setWindowTitle("Multiplayer");
-            gSyncDlg->setMinimumWidth(480);
+            gSyncDlg->setMinimumWidth(600);
 
             auto* layout = new QVBoxLayout(gSyncDlg.get());
 
@@ -1590,16 +1898,18 @@ bool Start(const std::string& romPath, std::string& error)
                 layout->addWidget(hostPanel);
             }
 
-            playerTable = new QTableWidget(0, 5, gSyncDlg.get());
-            playerTable->setHorizontalHeaderLabels({"", "#", "Player", "Ping", "Status"});
+            playerTable = new QTableWidget(0, 6, gSyncDlg.get());
+            playerTable->setHorizontalHeaderLabels({"", "#", "Player", "Game", "Ping", "Status"});
             playerTable->setIconSize(QSize(28, 28));
             playerTable->setColumnWidth(0, 38);
             playerTable->setColumnWidth(1, 28);
-            playerTable->setColumnWidth(3, 68);
-            playerTable->setColumnWidth(4, 72);
+            playerTable->setColumnWidth(2, 130);
+            playerTable->setColumnWidth(4, 68);
+            playerTable->setColumnWidth(5, 104);
+            playerTable->setWordWrap(false);
             playerTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
             playerTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
-            playerTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+            playerTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
             playerTable->verticalHeader()->setVisible(false);
             playerTable->verticalHeader()->setDefaultSectionSize(34);
             playerTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -1609,6 +1919,25 @@ bool Start(const std::string& romPath, std::string& error)
             if (!showHostPanel)
                 playerTable->hide();
             layout->addWidget(playerTable);
+
+            romPanel = new QWidget(gSyncDlg.get());
+            auto* romRow = new QHBoxLayout(romPanel);
+            romRow->setContentsMargins(0, 0, 0, 0);
+            romStatusLbl = new QLabel(romPanel);
+            romStatusLbl->setTextFormat(Qt::PlainText);
+            romStatusLbl->setWordWrap(true);
+            changeRomBtn = new QPushButton("Change Game...", romPanel);
+            changeRomBtn->setAutoDefault(false);
+            verifyRomBtn = new QPushButton("Verify ROMs", romPanel);
+            verifyRomBtn->setAutoDefault(false);
+            QObject::connect(changeRomBtn, &QPushButton::clicked, chooseRom);
+            QObject::connect(verifyRomBtn, &QPushButton::clicked, [&]() { if (requestVerify) requestVerify(); });
+            romRow->addWidget(romStatusLbl, 1);
+            romRow->addWidget(changeRomBtn);
+            romRow->addWidget(verifyRomBtn);
+            if (!showHostPanel)
+                romPanel->hide();
+            layout->addWidget(romPanel);
 
             chatPanel = new QWidget(gSyncDlg.get());
             auto* cv = new QVBoxLayout(chatPanel);
@@ -1668,6 +1997,15 @@ bool Start(const std::string& romPath, std::string& error)
     auto refreshRosterTable = [&]()
     {
         if (headless || !playerTable) return;
+        int players = 0;
+        for (int i = 0; i < kMaxPlayers; i++)
+            if (gPlayerConnected[i]) players++;
+        bool checking = RomsChecking();
+        romStatusLbl->setText(changeJob ? QString("Loading game...") : RomSummary());
+        changeRomBtn->setEnabled(!checking && !changeJob);
+        verifyRomBtn->setEnabled(!checking && !changeJob && players >= 2);
+        playerTable->setColumnHidden(3, !gRomLobby);
+        playerTable->horizontalHeader()->setSectionResizeMode(2, gRomLobby ? QHeaderView::Interactive : QHeaderView::Stretch);
         playerTable->setRowCount(0);
         for (int i = 0; i < kMaxPlayers; i++)
         {
@@ -1680,13 +2018,33 @@ bool Start(const std::string& romPath, std::string& error)
             playerTable->setItem(row, 1, new QTableWidgetItem(QString::number(i + 1)));
             playerTable->setItem(row, 2, new QTableWidgetItem(QString::fromUtf8(gPlayerNames[i].c_str())));
             QString pingStr = (i == 0) ? "Host" : (gPeerPingMs[i] >= 0 ? QString("%1 ms").arg(gPeerPingMs[i]) : "...");
-            playerTable->setItem(row, 3, new QTableWidgetItem(pingStr));
-            playerTable->setItem(row, 4, new QTableWidgetItem("Ready"));
+            auto* gameItem = new QTableWidgetItem(QFileInfo(QString::fromStdString(gPlayerRomNames[i])).completeBaseName());
+            gameItem->setToolTip(RomLabel(i));
+            playerTable->setItem(row, 3, gameItem);
+            playerTable->setItem(row, 4, new QTableWidgetItem(pingStr));
+            QString status = "Ready";
+            switch (gPlayerRomStatus[i])
+            {
+            case Rom_Checking: status = "Checking..."; break;
+            case Rom_OK: status = "ROM OK"; break;
+            case Rom_Bad: status = gMultiCard ? "Missing ROM" : "Different ROM"; break;
+            case Rom_NoAnswer: status = "No answer"; break;
+            default: break;
+            }
+            auto* statusItem = new QTableWidgetItem(status);
+            if (gPlayerRomStatus[i] == Rom_OK) statusItem->setForeground(QColor(90, 190, 110));
+            if (gPlayerRomStatus[i] == Rom_Bad || gPlayerRomStatus[i] == Rom_NoAnswer)
+            {
+                statusItem->setForeground(QColor(230, 90, 90));
+                statusItem->setToolTip(RomProblem(i));
+            }
+            playerTable->setItem(row, 5, statusItem);
         }
         if (playerTable->rowCount() > 0 && playerTable->isHidden())
         {
             playerTable->show();
             if (chatPanel) chatPanel->show();
+            if (romPanel && gRomLobby) romPanel->show();
             if (gSyncDlg) gSyncDlg->adjustSize();
         }
     };
@@ -1820,13 +2178,20 @@ bool Start(const std::string& romPath, std::string& error)
         }
 
         // host save data, sent to every client so all PCs start identically
+        gRomLobby = true;
         gPlayerRomHashes[0] = gRomHash;
         gPlayerRomNames[0] = gLocalRomName;
-        LoadLocalSave(romPath, gPlayerSaves[0]);
+        gPlayerRomSizes[0] = gLocalRomSize;
+        gPlayerRomAware[0] = true;
+        LoadLocalSave(gLocalRomPath, gPlayerSaves[0]);
         Log("host save roomId=%s: %zu bytes\n", roomId.c_str(), gPlayerSaves[0].size());
 
         int connected = 1;
         bool startRequested = false;
+        bool startAfterVerify = false;
+        bool autoStart = false;
+        u32 verifyId = 0;
+        auto verifyDeadline = std::chrono::steady_clock::now();
 
         QNetworkAccessManager* nam = nullptr;
         QUdpSocket* beaconSock = nullptr;
@@ -1864,8 +2229,9 @@ bool Start(const std::string& romPath, std::string& error)
                 if (gAutoDelay)
                     gDelay = recommendedDelay();
                 refreshRosterTable();
-                startBtn->setEnabled(connected >= 2);
-                startBtn->setText(connected >= 2
+                bool checking = RomsChecking();
+                startBtn->setEnabled(connected >= 2 && !checking && !changeJob);
+                startBtn->setText(startAfterVerify ? QString("Checking ROMs...") : connected >= 2
                     ? QString("Start Game (%1/%2)").arg(connected).arg(maxPlayers)
                     : QString("Waiting for Players (%1/%2)").arg(connected).arg(maxPlayers));
                 if (gSyncStatusLbl) gSyncStatusLbl->hide();
@@ -1903,6 +2269,143 @@ bool Start(const std::string& romPath, std::string& error)
             }
             for (int i = 1; i < kMaxPlayers; i++)
                 if (gClientPeers[i]) SendTo(gClientPeers[i], w, true);
+        };
+
+        auto broadcastRomStateLocked = [&]()
+        {
+            if (!gHost) return;
+            u8 mask = 0;
+            for (int i = 0; i < kMaxPlayers; i++)
+                if (gPlayerConnected[i]) mask |= (1 << i);
+            Writer w;
+            w.u8_(Msg_RomState);
+            w.u8_(mask);
+            for (int i = 0; i < kMaxPlayers; i++)
+            {
+                if (!(mask & (1 << i))) continue;
+                w.u64_(gPlayerRomHashes[i]);
+                w.u32_(gPlayerRomSizes[i]);
+                w.u32_((u32)gPlayerRomNames[i].size());
+                w.bytes((const u8*)gPlayerRomNames[i].data(), gPlayerRomNames[i].size());
+                w.u8_(gPlayerRomStatus[i]);
+                w.u8_(gPlayerRomHave[i]);
+            }
+            for (int i = 1; i < kMaxPlayers; i++)
+                if (gClientPeers[i] && gPlayerRomAware[i]) SendTo(gClientPeers[i], w, true);
+            enet_host_flush(gHost);
+        };
+
+        auto sendWelcomeLocked = [&](int slot)
+        {
+            Writer w;
+            w.u8_(Msg_Welcome); w.u8_((u8)slot); w.u8_((u8)0); w.u8_((u8)gDelay); w.u8_(gUseJIT ? 1 : 0);
+            w.u32_((u32)gPlayerSaves[0].size()); w.bytes(gPlayerSaves[0].data(), gPlayerSaves[0].size());
+            w.u8_(gMultiCard ? 1 : 0);
+            SendTo(gClientPeers[slot], w, true);
+        };
+
+        auto resetRomCheck = [&]()
+        {
+            verifyId++;
+            verifyJob.reset();
+            startAfterVerify = false;
+            for (int i = 0; i < kMaxPlayers; i++)
+            {
+                gPlayerRomStatus[i] = Rom_Unknown;
+                gPlayerRomHave[i] = 0;
+            }
+        };
+
+        auto setRomResult = [&](int slot, u8 have)
+        {
+            u8 need = (u8)(1 | (1 << slot));
+            if (gMultiCard)
+                for (int i = 0; i < kMaxPlayers; i++)
+                    if (gPlayerConnected[i]) need |= (1 << i);
+            gPlayerRomHave[slot] = have;
+            gPlayerRomStatus[slot] = ((have & need) == need) ? Rom_OK : Rom_Bad;
+        };
+
+        auto finishVerify = [&]()
+        {
+            if (RomsChecking()) return;
+            bool start = startAfterVerify;
+            startAfterVerify = false;
+            QStringList problems = RomProblems();
+            Log("rom check %u: %s\n", verifyId, problems.isEmpty() ? "ok" : problems.join(" ").toStdString().c_str());
+            if (!start) return;
+            if (problems.isEmpty())
+            {
+                if (connected >= 2) startRequested = true;
+            }
+            else if (gSyncDlg)
+            {
+                auto* box = new QMessageBox(QMessageBox::Warning, "Cannot start",
+                    problems.join("\n") + (gMultiCard
+                        ? "\n\nIn Multi-Card mode every player needs the .nds files of all the players in their ROM folder."
+                        : "\n\nEvery player must use the same ROM file. Use \"Change Game...\" to pick another one."),
+                    QMessageBox::Ok, gSyncDlg.get());
+                box->setAttribute(Qt::WA_DeleteOnClose);
+                box->open();
+            }
+        };
+
+        auto beginVerify = [&](bool forStart)
+        {
+            if (connected < 2 || changeJob || startRequested) return;
+            if (RomsChecking())
+            {
+                startAfterVerify |= forStart;
+                return;
+            }
+            resetRomCheck();
+            startAfterVerify = forStart;
+            verifyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            for (int i = 0; i < kMaxPlayers; i++)
+            {
+                if (!gPlayerConnected[i]) continue;
+                if (gPlayerRomAware[i]) { gPlayerRomStatus[i] = Rom_Checking; continue; }
+                u8 have = 0;
+                for (int j = 0; j < kMaxPlayers; j++)
+                    if (gPlayerConnected[j] && gPlayerRomHashes[j] == gPlayerRomHashes[i]) have |= (1 << j);
+                setRomResult(i, have);
+                if (gMultiCard && gPlayerRomStatus[i] == Rom_Bad) gPlayerRomStatus[i] = Rom_Legacy;
+            }
+            {
+                std::lock_guard<std::mutex> lk(gNetMutex);
+                broadcastRomStateLocked();
+                Writer w; w.u8_(Msg_RomVerify); w.u32_(verifyId);
+                for (int i = 1; i < kMaxPlayers; i++)
+                    if (gClientPeers[i] && gPlayerRomAware[i]) SendTo(gClientPeers[i], w, true);
+                enet_host_flush(gHost);
+            }
+            verifyJob = StartVerifyJob(verifyId);
+            updateLobbyUI();
+        };
+
+        auto romResultArrived = [&](int slot, u32 id, u8 have)
+        {
+            if (id != verifyId || gPlayerRomStatus[slot] != Rom_Checking) return;
+            setRomResult(slot, have);
+            finishVerify();
+            {
+                std::lock_guard<std::mutex> lk(gNetMutex);
+                broadcastRomStateLocked();
+            }
+            updateLobbyUI();
+        };
+
+        auto pollVerifyTimeout = [&]()
+        {
+            if (!RomsChecking() || std::chrono::steady_clock::now() < verifyDeadline) return;
+            for (int i = 0; i < kMaxPlayers; i++)
+                if (gPlayerConnected[i] && gPlayerRomStatus[i] == Rom_Checking) gPlayerRomStatus[i] = Rom_NoAnswer;
+            finishVerify();
+            {
+                std::lock_guard<std::mutex> lk(gNetMutex);
+                broadcastRomStateLocked();
+            }
+            updateLobbyUI();
         };
 
         auto sendLobbyPingsLocked = [&]()
@@ -2001,7 +2504,7 @@ bool Start(const std::string& romPath, std::string& error)
         auto sendLobbyBeacon = [&](bool closing, bool sendCloud = true)
         {
             if (headless) return;
-            QFileInfo romFi(QString::fromStdString(romPath));
+            QFileInfo romFi(QString::fromStdString(gLocalRomPath));
             QString wireRoomName = QString::fromUtf8(gRoomName.c_str());
             if (!gPublishLobby && !wireRoomName.startsWith("__priv__:"))
                 wireRoomName = "__priv__:" + wireRoomName;
@@ -2061,6 +2564,25 @@ bool Start(const std::string& romPath, std::string& error)
             }
         };
 
+        requestVerify = [&]() { beginVerify(false); };
+        localVerifyDone = [&](const RomJob& job) { romResultArrived(0, job.id, job.have); };
+        localRomChanged = [&]()
+        {
+            gPlayerRomHashes[0] = gRomHash;
+            gPlayerRomNames[0] = gLocalRomName;
+            gPlayerRomSizes[0] = gLocalRomSize;
+            LoadLocalSave(gLocalRomPath, gPlayerSaves[0]);
+            resetRomCheck();
+            {
+                std::lock_guard<std::mutex> lk(gNetMutex);
+                for (int i = 1; i < kMaxPlayers; i++)
+                    if (gClientPeers[i]) sendWelcomeLocked(i);
+                broadcastRomStateLocked();
+            }
+            updateLobbyUI();
+            sendLobbyBeacon(false, true);
+        };
+
         if (autoLobby && !headless && gSyncDlg)
         {
             if (auto* roomEdit = gSyncDlg->findChild<QLineEdit*>("hostRoomEdit"))
@@ -2072,7 +2594,7 @@ bool Start(const std::string& romPath, std::string& error)
                     .arg(gPassHash ? "Password" : "Open"));
             }
             if (startBtn)
-                QObject::connect(startBtn, &QPushButton::clicked, [&]() { startRequested = true; });
+                QObject::connect(startBtn, &QPushButton::clicked, [&]() { beginVerify(true); });
 
             nam = new QNetworkAccessManager(gSyncDlg.get());
             beaconSock = new QUdpSocket(gSyncDlg.get());
@@ -2140,12 +2662,13 @@ bool Start(const std::string& romPath, std::string& error)
                             gPlayerNames[i].clear();
                             gPlayerAvatars[i].clear();
                             gPlayerSaves[i].clear();
-                            gPlayerRomHashes[i] = 0;
-                            gPlayerRomNames[i].clear();
+                            ClearPlayerRom(i);
                             gPeerPingMs[i] = -1;
                             connected--;
+                            resetRomCheck();
                         }
                     broadcastLobbyStateLocked();
+                    broadcastRomStateLocked();
                 }
                 updateLobbyUI();
                 sendLobbyBeacon(false, true);
@@ -2223,6 +2746,42 @@ bool Start(const std::string& romPath, std::string& error)
                     }
                     return true;
                 }
+                if (pktType == Msg_RomChange)
+                {
+                    int slot = FindClientSlot(ev.peer);
+                    u64 hash = r.u64_();
+                    u32 size = r.u32_();
+                    u32 nl = r.u32_();
+                    std::string name;
+                    if (nl > 0 && nl <= 256 && r.need(nl)) { name.assign((const char*)r.p + r.pos, nl); r.pos += nl; }
+                    u32 sl = r.u32_();
+                    if (slot <= 0 || !r.ok || !hash || sl > kMaxSaveBytes || !r.need(sl)) return true;
+                    gPlayerSaves[slot].assign(r.p + r.pos, r.p + r.pos + sl);
+                    gPlayerRomHashes[slot] = hash;
+                    gPlayerRomSizes[slot] = size;
+                    gPlayerRomNames[slot] = std::move(name);
+                    Log("client %d changed game to %s (%016llX)\n", slot, gPlayerRomNames[slot].c_str(), (unsigned long long)hash);
+                    resetRomCheck();
+                    {
+                        std::lock_guard<std::mutex> lk(gNetMutex);
+                        broadcastRomStateLocked();
+                    }
+                    updateLobbyUI();
+                    return true;
+                }
+                if (pktType == Msg_RomVerify)
+                {
+                    if (FindClientSlot(ev.peer) > 0) beginVerify(false);
+                    return true;
+                }
+                if (pktType == Msg_RomResult)
+                {
+                    int slot = FindClientSlot(ev.peer);
+                    u32 id = r.u32_();
+                    u8 have = r.u8_();
+                    if (slot > 0 && r.ok) romResultArrived(slot, id, have);
+                    return true;
+                }
                 if (pktType != Msg_Hello) return true;
                 u32 magic = r.u32_(), ver = r.u32_();
                 u64 rh = r.u64_(), b7 = r.u64_(), b9 = r.u64_(), fw = r.u64_(), ph = r.u64_();
@@ -2255,11 +2814,13 @@ bool Start(const std::string& romPath, std::string& error)
                     clientRomName.assign((const char*)r.p + r.pos, romNameLen);
                     r.pos += romNameLen;
                 }
+                bool clientRomAware = r.has(4);
+                u32 clientRomSize = clientRomAware ? r.u32_() : 0;
                 std::string reason;
                 if (!r.ok || magic != kMagic) reason = "Netplay protocol mismatch. All players must use melonDS Multiplayer.";
                 else if (ver != kVersion) reason = "Netplay version mismatch (host v" + std::to_string(kVersion) + ", client v" + std::to_string(ver) + "). Please make sure everyone updates to the latest version on GitHub.";
                 else if (gPassHash != 0 && ph != gPassHash) reason = "Wrong room password.";
-                else if (!gMultiCard && rh != gRomHash) reason = "ROM mismatch with host. Every player must use the exact same ROM file.";
+                else if ((!autoLobby || headless) && !gMultiCard && rh != gRomHash) reason = "ROM mismatch with host. Every player must use the exact same ROM file.";
                 else if (b7 != gBios7Hash || b9 != gBios9Hash) reason = "BIOS mismatch (bios7.bin / bios9.bin) with host.";
                 else if (fw != gFwHash) reason = "Firmware mismatch (firmware.bin) with host.";
                 else if (connected >= maxPlayers) reason = "Room is full.";
@@ -2282,27 +2843,29 @@ bool Start(const std::string& romPath, std::string& error)
                 gPlayerNames[slot] = clientName.empty() ? ("Player " + std::to_string(slot + 1)) : clientName;
                 gPlayerAvatars[slot] = std::move(clientAvatar);
                 gPlayerSaves[slot] = std::move(clientSave);
+                resetRomCheck();
                 gPlayerRomHashes[slot] = rh;
                 gPlayerRomNames[slot] = std::move(clientRomName);
+                gPlayerRomSizes[slot] = clientRomSize;
+                gPlayerRomAware[slot] = clientRomAware;
                 gPeerPingMs[slot] = -1;
                 connected++;
 
-                Writer w;
-                w.u8_(Msg_Welcome); w.u8_((u8)slot); w.u8_((u8)0); w.u8_((u8)gDelay); w.u8_(gUseJIT ? 1 : 0);
-                w.u32_((u32)gPlayerSaves[0].size()); w.bytes(gPlayerSaves[0].data(), gPlayerSaves[0].size());
-                w.u8_(gMultiCard ? 1 : 0);
-                SendTo(ev.peer, w, true);
+                sendWelcomeLocked(slot);
                 broadcastLobbyStateLocked();
+                broadcastRomStateLocked();
                 sendLobbyPingsLocked();
                 enet_host_flush(gHost);
                 Log("client accepted as slot %d (%s)\n", slot, gPlayerNames[slot].c_str());
                 updateLobbyUI();
                 sendLobbyBeacon(false, true);
-                if (autoLobby && autoStartAt >= 2 && connected >= autoStartAt)
-                    startRequested = true;
+                autoStart = autoLobby && autoStartAt >= 2 && connected >= autoStartAt;
             }
             return true;
         }, [&]() {
+            pollRomJobs();
+            pollVerifyTimeout();
+            if (autoStart) { autoStart = false; beginVerify(true); }
             if (autoLobby) return headless ? (connected >= maxPlayers) : (startRequested && connected >= 2);
             return connected >= gNumPlayers;
         }, error);
@@ -2330,6 +2893,7 @@ bool Start(const std::string& romPath, std::string& error)
                 }
             }
         }
+        closeRomUI();
         if (hostPanel) hostPanel->hide();
         if (playerTable) playerTable->hide();
         if (chatPanel) chatPanel->hide();
@@ -2532,7 +3096,7 @@ bool Start(const std::string& romPath, std::string& error)
         if (!gHost) { FinishLoading(); error = "Could not create network client."; return false; }
         DisableSocketInherit(gHost);
 
-        LoadLocalSave(romPath, gLocalSave);
+        LoadLocalSave(gLocalRomPath, gLocalSave);
 
         ENetAddress addr;
         enet_address_set_host(&addr, gAddr.c_str());
@@ -2542,6 +3106,32 @@ bool Start(const std::string& romPath, std::string& error)
         if (!gHostPeer) { FinishLoading(); error = "Could not initiate connection to host."; return false; }
 
         setSyncStatus("Connecting to host...");
+
+        requestVerify = [&]()
+        {
+            Writer w; w.u8_(Msg_RomVerify);
+            std::lock_guard<std::mutex> lk(gNetMutex);
+            SendTo(gHostPeer, w, true);
+            enet_host_flush(gHost);
+        };
+        localVerifyDone = [&](const RomJob& job)
+        {
+            Writer w; w.u8_(Msg_RomResult); w.u32_(job.id); w.u8_(job.have);
+            std::lock_guard<std::mutex> lk(gNetMutex);
+            SendTo(gHostPeer, w, true);
+            enet_host_flush(gHost);
+        };
+        localRomChanged = [&]()
+        {
+            LoadLocalSave(gLocalRomPath, gLocalSave);
+            Writer w;
+            w.u8_(Msg_RomChange); w.u64_(gRomHash); w.u32_(gLocalRomSize);
+            w.u32_((u32)gLocalRomName.size()); w.bytes((const u8*)gLocalRomName.data(), gLocalRomName.size());
+            w.u32_((u32)gLocalSave.size()); w.bytes(gLocalSave.data(), gLocalSave.size());
+            std::lock_guard<std::mutex> lk(gNetMutex);
+            SendTo(gHostPeer, w, true);
+            enet_host_flush(gHost);
+        };
 
         bool welcomed = false;
         bool lobbyStarted = false;
@@ -2565,6 +3155,7 @@ bool Start(const std::string& romPath, std::string& error)
                 if (!gLocalSave.empty()) w.bytes(gLocalSave.data(), gLocalSave.size());
                 w.u32_((u32)gLocalRomName.size());
                 if (!gLocalRomName.empty()) w.bytes((const u8*)gLocalRomName.data(), gLocalRomName.size());
+                w.u32_(gLocalRomSize);
                 std::lock_guard<std::mutex> lk(gNetMutex);
                 SendTo(gHostPeer, w, true);
                 enet_host_flush(gHost);
@@ -2628,8 +3219,7 @@ bool Start(const std::string& romPath, std::string& error)
                             gPlayerNames[i].clear();
                             gPlayerAvatars[i].clear();
                             gPlayerSaves[i].clear();
-                            gPlayerRomHashes[i] = 0;
-                            gPlayerRomNames[i].clear();
+                            ClearPlayerRom(i);
                             gPeerPingMs[i] = -1;
                             continue;
                         }
@@ -2689,6 +3279,36 @@ bool Start(const std::string& romPath, std::string& error)
                         AppendChatMedia(sender.empty() ? "Player" : sender, fmt, bytes);
                     }
                 }
+                else if (t == Msg_RomState)
+                {
+                    gRomLobby = true;
+                    u8 mask = r.u8_();
+                    for (int i = 0; i < kMaxPlayers; i++)
+                    {
+                        ClearPlayerRom(i);
+                        if (!(mask & (1 << i))) continue;
+                        u64 hash = r.u64_();
+                        u32 size = r.u32_();
+                        u32 nl = r.u32_();
+                        std::string name;
+                        if (nl > 0 && nl <= 256 && r.need(nl)) { name.assign((const char*)r.p + r.pos, nl); r.pos += nl; }
+                        u8 status = r.u8_();
+                        u8 have = r.u8_();
+                        if (!r.ok) break;
+                        gPlayerRomHashes[i] = hash;
+                        gPlayerRomSizes[i] = size;
+                        gPlayerRomNames[i] = std::move(name);
+                        gPlayerRomStatus[i] = status;
+                        gPlayerRomHave[i] = have;
+                    }
+                    if (romPanel && romPanel->isHidden()) romPanel->show();
+                    refreshRosterTable();
+                }
+                else if (t == Msg_RomVerify)
+                {
+                    u32 id = r.u32_();
+                    if (r.ok) verifyJob = StartVerifyJob(id);
+                }
                 else if (t == Msg_LobbyStart)
                 {
                     gNumPlayers = r.u8_();
@@ -2734,7 +3354,14 @@ bool Start(const std::string& romPath, std::string& error)
                             }
                         }
                     }
+                    u64 expectedRom = gPlayerRomHashes[gMultiCard ? gSlot : 0];
+                    if (expectedRom && expectedRom != gRomHash)
+                    {
+                        error = "The host started the game with a different ROM than yours.";
+                        return false;
+                    }
                     lobbyStarted = true;
+                    closeRomUI();
                     if (playerTable) playerTable->hide();
                     if (chatPanel) chatPanel->hide();
                     if (cancelBtn) cancelBtn->setEnabled(false);
@@ -2746,6 +3373,7 @@ bool Start(const std::string& romPath, std::string& error)
         }, [&]()
         {
             if (lobbyStarted) return true;
+            pollRomJobs();
             if (!welcomed)
             {
                 auto now = std::chrono::steady_clock::now();
@@ -2903,9 +3531,25 @@ bool WaitAndGo(std::string& error)
 
 void Abort()
 {
+    gAbortRequested = true;
     gPeerLost = true;
     gGo = true;
     gInCV.notify_all();
+}
+
+void ArmExitWatchdog(int seconds)
+{
+    static std::atomic<bool> armed{false};
+    if (armed.exchange(true)) return;
+    Log("exit watchdog armed (%d s)\n", seconds);
+    std::thread([seconds]() {
+        std::this_thread::sleep_for(std::chrono::seconds(seconds));
+#ifdef _WIN32
+        TerminateProcess(GetCurrentProcess(), 0);
+#else
+        _exit(0);
+#endif
+    }).detach();
 }
 
 void Stop()
@@ -2925,9 +3569,10 @@ void Stop()
     if (gNetThread.joinable()) gNetThread.join();
     std::lock_guard<std::mutex> lk(gNetMutex);
     gHostPeer = nullptr;
-    for (int i = 0; i < kMaxPlayers; i++) { gClientPeers[i] = nullptr; gPlayerSaves[i].clear(); gPlayerRomHashes[i] = 0; gPlayerRomNames[i].clear(); }
+    for (int i = 0; i < kMaxPlayers; i++) { gClientPeers[i] = nullptr; gPlayerSaves[i].clear(); ClearPlayerRom(i); }
     gLocalSave.clear();
     gLocalRomName.clear();
+    gLocalRomPath.clear();
     if (gHost)
     {
         enet_host_flush(gHost);
